@@ -667,3 +667,121 @@ class TestWrappersFloat32Radiance:
         assert np.all(np.isfinite(radiance))
         assert captured["clouds_and_surface_water_mask"][[1, 2], [1, 4]].all()
 
+
+# ── compute(): masks computed once per call ─────────────────────────────
+
+
+def _pixel_box_polygon(transform: Affine, row: int, col: int, size: int) -> Polygon:
+    """WGS84 polygon covering the pixels [row:row+size, col:col+size] of an EPSG:32610 grid."""
+    from pyproj import Transformer
+
+    t = Transformer.from_crs("EPSG:32610", "EPSG:4326", always_xy=True)
+    x0, y0 = transform * (col, row)
+    x1, y1 = transform * (col + size, row + size)
+    lon0, lat0 = t.transform(x0, y0)
+    lon1, lat1 = t.transform(x1, y1)
+    return Polygon([(lon0, lat0), (lon0, lat1), (lon1, lat1), (lon1, lat0)])
+
+
+class TestComputeMasksOncePerCall:
+    def _scene_with_three_plumes(self):
+        scene = _build_synthetic_scene(h=60, w=60, plume_origin=(10, 10), plume_size=6)
+        transform = scene["cmf"].transform
+        polygons = []
+        for row, col in [(10, 10), (40, 15), (25, 45)]:
+            scene["cmf"].values[row:row + 6, col:col + 6] = 500.0
+            # Keep the in-plume radiance distinct per plume so pairs differ.
+            scene["radiance"][row:row + 6, col:col + 6, :] *= 0.9
+            polygons.append(_pixel_box_polygon(transform, row, col, 6))
+        scene["polygons"] = polygons
+        scene["clouds_and_surface_water_mask"][30:33, 30:33] = True
+        return scene
+
+    def test_masks_computed_once_and_match_per_polygon_masks(self, monkeypatch):
+        """compute_masks runs once for N polygons, and get_radiance_ratio receives exactly
+        the masks the previous per-polygon code built."""
+        import warnings as _warnings
+
+        from scipy.optimize import OptimizeWarning
+
+        scene = self._scene_with_three_plumes()
+        original_compute_masks = pv.compute_masks
+        original_get_radiance_ratio = pv.get_radiance_ratio
+        compute_masks_calls = []
+        seen = []
+
+        def counting_compute_masks(*args, **kwargs):
+            compute_masks_calls.append(1)
+            return original_compute_masks(*args, **kwargs)
+
+        def checking_get_radiance_ratio(*args, **kwargs):
+            combined_mask, background_mask = args[10], args[11]
+            pol_idx = len(seen)
+            # Previous behaviour: fresh masks per polygon, plus the other-plume exclusion.
+            mf_values = args[4]
+            old_combined, old_background = original_compute_masks(
+                mf_values, 30,
+                clouds_and_surface_water_mask=scene["clouds_and_surface_water_mask"],
+            )
+            exclusion = pv.compute_other_plumes_exclusion_mask(
+                scene["polygons"], pol_idx, scene["cmf"]
+            )
+            old_background = old_background | exclusion.values.astype(bool)
+            np.testing.assert_array_equal(combined_mask, old_combined)
+            np.testing.assert_array_equal(background_mask, old_background)
+            seen.append(background_mask)
+            return original_get_radiance_ratio(*args, **kwargs)
+
+        monkeypatch.setattr(pv, "compute_masks", counting_compute_masks)
+        monkeypatch.setattr(pv, "get_radiance_ratio", checking_get_radiance_ratio)
+
+        with _warnings.catch_warnings():
+            _warnings.simplefilter("ignore", OptimizeWarning)
+            result = pv.compute(radius=8, num_pts=4, random_seed=0, **scene)
+
+        assert len(compute_masks_calls) == 1
+        assert len(seen) == 3
+        # Each polygon gets its own background mask (not shared or mutated across polygons).
+        assert seen[0] is not seen[1] and seen[1] is not seen[2]
+        assert sorted(result) == [0, 1, 2]
+
+    def test_results_do_not_depend_on_mask_reuse(self, monkeypatch):
+        """Same per-polygon scores as recomputing the masks for every polygon."""
+        import warnings as _warnings
+
+        from scipy.optimize import OptimizeWarning
+
+        scene = self._scene_with_three_plumes()
+        original_compute_masks = pv.compute_masks
+
+        with _warnings.catch_warnings():
+            _warnings.simplefilter("ignore", OptimizeWarning)
+            new = pv.compute(radius=8, num_pts=4, random_seed=0, **scene)
+
+            # Previous behaviour: masks recomputed (fresh arrays) before each polygon.
+            original_get_radiance_ratio = pv.get_radiance_ratio
+
+            def fresh_masks_get_radiance_ratio(*args, **kwargs):
+                args = list(args)
+                pol_idx = fresh_masks_get_radiance_ratio.calls
+                fresh_masks_get_radiance_ratio.calls += 1
+                combined, background = original_compute_masks(
+                    args[4], 30,
+                    clouds_and_surface_water_mask=scene["clouds_and_surface_water_mask"],
+                )
+                exclusion = pv.compute_other_plumes_exclusion_mask(
+                    scene["polygons"], pol_idx, scene["cmf"]
+                )
+                args[10] = combined
+                args[11] = background | exclusion.values.astype(bool)
+                return original_get_radiance_ratio(*args, **kwargs)
+
+            fresh_masks_get_radiance_ratio.calls = 0
+            monkeypatch.setattr(pv, "get_radiance_ratio", fresh_masks_get_radiance_ratio)
+            old = pv.compute(radius=8, num_pts=4, random_seed=0, **scene)
+
+        assert sorted(new) == sorted(old) == [0, 1, 2]
+        for pol_idx in new:
+            assert new[pol_idx]["D_norm"] == old[pol_idx]["D_norm"]
+            assert new[pol_idx]["alpha_con_len"] == old[pol_idx]["alpha_con_len"]
+            np.testing.assert_array_equal(new[pol_idx]["ratio"], old[pol_idx]["ratio"])

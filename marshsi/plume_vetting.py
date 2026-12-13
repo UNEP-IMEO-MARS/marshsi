@@ -235,6 +235,12 @@ def compute(
             f"target_signature must be 1-D or 2-D, got shape {target_signature.shape}"
         )
 
+    # The masks don't depend on the polygon: compute them once per call.
+    combined_mask, scene_background_mask = compute_masks(
+        mf_values, mf_threshold,
+        clouds_and_surface_water_mask=clouds_and_surface_water_mask,
+    )
+
     scores_per_polygon = {}
     for pol_idx, polygon in enumerate(polygons):
         if target_signature.ndim == 1:
@@ -267,12 +273,8 @@ def compute(
         #     f"polygon_bounds={polygon.bounds}"
         # )
 
-        combined_mask, background_mask = compute_masks(
-            mf_values, mf_threshold,
-            clouds_and_surface_water_mask=clouds_and_surface_water_mask,
-        )
         exclusion_mask = compute_other_plumes_exclusion_mask(polygons, pol_idx, cmf)
-        background_mask = background_mask | exclusion_mask.values.astype(bool)
+        background_mask = scene_background_mask | exclusion_mask.values.astype(bool)
         orig_points_inside_plume = coords_inside_plume_from_binary(plume_mask, False)
 
         results = get_radiance_ratio(
