@@ -457,3 +457,213 @@ class TestComputeEmitMaskAugmentation:
 
         with pytest.raises(ValueError, match="Water flag"):
             pv.compute_emit(emit_image, cmf, polygons=[], use_l2a_mask=True)
+
+
+# ── in-place fill / non-finite replacement ─────────────────────────────
+
+
+def _radiance_with_invalids(fill_value: float) -> np.ndarray:
+    """(B, H, W) float32 cube with fill, below-fill, NaN and ±inf entries."""
+    rng = np.random.RandomState(1)
+    values = (1.0 + rng.rand(6, 5, 4)).astype(np.float32)
+    values[:, 0, 0] = fill_value  # whole-pixel fill
+    values[2, 1, 1] = fill_value  # single-band fill
+    values[3, 1, 2] = fill_value - 5  # below fill (PRISMA only)
+    values[1, 2, 2] = np.nan
+    values[4, 3, 1] = np.inf
+    values[0, 4, 3] = -np.inf
+    return values
+
+
+class TestZeroInvalidRadianceInplace:
+    """The in-place routine matches the previous ``np.where`` logic of each wrapper."""
+
+    def test_emit_matches_previous_logic(self):
+        values = _radiance_with_invalids(pv.EMIT_RADIANCE_FILL_VALUE)
+        rdn_raw = np.transpose(values.copy(), (1, 2, 0))
+        old_invalid = (np.any(~np.isfinite(rdn_raw), axis=-1)
+                       | np.any(rdn_raw == pv.EMIT_RADIANCE_FILL_VALUE, axis=-1))
+        old_rdn = np.where(rdn_raw == pv.EMIT_RADIANCE_FILL_VALUE, 0, rdn_raw)
+        # The previous EMIT code left non-finite values (masked pixels) as they were;
+        # they are now zeroed too.
+        old_rdn = np.where(np.isfinite(old_rdn), old_rdn, 0)
+
+        rdn_invalid = pv._zero_invalid_radiance_inplace(values, pv.EMIT_RADIANCE_FILL_VALUE)
+
+        np.testing.assert_array_equal(rdn_invalid, old_invalid)
+        np.testing.assert_array_equal(np.transpose(values, (1, 2, 0)), old_rdn)
+        assert values.dtype == np.float32
+
+    def test_prisma_matches_previous_logic(self):
+        values = _radiance_with_invalids(pv.PRISMA_RADIANCE_FILL_VALUE)
+        old_values = values.astype(np.float64)
+        old_invalid = np.any(~np.isfinite(old_values), axis=0) | np.any(
+            old_values <= pv.PRISMA_RADIANCE_FILL_VALUE, axis=0
+        )
+        old_rdn = np.transpose(old_values, (1, 2, 0))
+        old_rdn = np.where(np.isfinite(old_rdn), old_rdn, 0.0)
+        old_rdn = np.where(old_rdn <= pv.PRISMA_RADIANCE_FILL_VALUE, 0.0, old_rdn)
+
+        rdn_invalid = pv._zero_invalid_radiance_inplace(
+            values, pv.PRISMA_RADIANCE_FILL_VALUE, fill_or_below=True
+        )
+
+        np.testing.assert_array_equal(rdn_invalid, old_invalid)
+        np.testing.assert_array_equal(np.transpose(values, (1, 2, 0)), old_rdn)
+        assert rdn_invalid[1, 2]  # below-fill value counts as fill
+
+    def test_enmap_matches_previous_logic(self):
+        fill_val = -32768.0
+        values = _radiance_with_invalids(fill_val)
+        rdn = np.transpose(values, (1, 2, 0)).astype(np.float64)
+        old_invalid = np.any(~np.isfinite(rdn), axis=-1) | np.any(rdn == fill_val, axis=-1)
+        rdn[rdn == fill_val] = 0.0
+        old_rdn = np.where(~np.isfinite(rdn), 0.0, rdn)
+
+        rdn_invalid = pv._zero_invalid_radiance_inplace(values, fill_val)
+
+        np.testing.assert_array_equal(rdn_invalid, old_invalid)
+        np.testing.assert_array_equal(np.transpose(values, (1, 2, 0)), old_rdn)
+        assert not rdn_invalid[1, 2]  # below fill is not fill for EnMAP
+
+
+# ── wrappers hand compute() one float32 cube ───────────────────────────
+
+
+TRANSFORM_60M = Affine(60.0, 0.0, 500000.0, 0.0, -60.0, 4000000.0)
+CRS_UTM10 = "EPSG:32610"
+
+
+def _patch_compute(monkeypatch) -> dict:
+    captured = {}
+
+    def fake_compute(**kwargs):
+        captured.update(kwargs)
+        return {}
+
+    monkeypatch.setattr(pv, "compute", fake_compute)
+    return captured
+
+
+def _zero_cmf(h: int, w: int) -> GeoTensor:
+    return GeoTensor(np.zeros((h, w), dtype=np.float32), transform=TRANSFORM_60M,
+                     crs=CRS_UTM10, fill_value_default=-9999.0)
+
+
+class TestWrappersFloat32Radiance:
+    def test_compute_emit_passes_float32(self, monkeypatch):
+        captured = _patch_compute(monkeypatch)
+        monkeypatch.setattr(pv, "load_target_spectrum_mf", lambda _img: np.ones(50))
+        h, w, b = 8, 9, 50
+        rdn = np.ones((h, w, b))  # float64 in, float32 out
+        rdn[2, 3, 4] = pv.EMIT_RADIANCE_FILL_VALUE
+        emit_image = _mock_emit_image(rdn, np.linspace(400, 2500, b), TRANSFORM_60M, CRS_UTM10)
+
+        pv.compute_emit(emit_image, _zero_cmf(h, w), polygons=[])
+
+        radiance = captured["radiance"]
+        assert radiance.dtype == np.float32
+        assert radiance.shape == (h, w, b)
+        assert radiance[2, 3, 4] == 0
+        assert np.all(radiance[2, 3, :4] == 1)
+        assert captured["clouds_and_surface_water_mask"][2, 3]
+
+    def test_compute_prisma_passes_float32(self, monkeypatch):
+        captured = _patch_compute(monkeypatch)
+        h, w, b = 7, 6, 20
+        rdn_hwb = 1.0 + np.random.RandomState(0).rand(h, w, b)
+        rdn_hwb[1, 2, :] = pv.PRISMA_RADIANCE_FILL_VALUE
+        rdn_hwb[3, 4, 5] = pv.PRISMA_RADIANCE_FILL_VALUE - 1
+        rdn_hwb[5, 1, 7] = np.nan
+
+        def fake_read_to_crs(data, lons, lats, resolution_dst, fill_value_default, dst_crs):
+            # Like griddata.read_to_crs: float64 (B, H, W) output whatever the input dtype.
+            return GeoTensor(np.transpose(data, (2, 0, 1)).astype(np.float64),
+                             transform=TRANSFORM_60M, crs=dst_crs,
+                             fill_value_default=fill_value_default)
+
+        monkeypatch.setattr(pv.griddata, "read_to_crs", fake_read_to_crs)
+        pi = MagicMock()
+        pi.load_raw.return_value = np.transpose(rdn_hwb, (1, 0, 2))  # (column, row, band)
+        pi.wavelength_swir = np.tile(np.linspace(2000, 2500, b), (w, 1))
+
+        pv.compute_prisma(pi, _zero_cmf(h, w), polygons=[], target_signature=np.ones(b))
+
+        radiance = captured["radiance"]
+        mask = captured["clouds_and_surface_water_mask"]
+        assert radiance.dtype == np.float32
+        assert radiance.shape == (h, w, b)
+        assert np.all(np.isfinite(radiance))
+        np.testing.assert_array_equal(np.argwhere(mask), [[1, 2], [3, 4], [5, 1]])
+        assert np.all(radiance[1, 2] == 0)
+        assert radiance[3, 4, 5] == 0 and radiance[5, 1, 7] == 0
+        np.testing.assert_array_equal(radiance[~mask], rdn_hwb[~mask].astype(np.float32))
+
+    def test_compute_enmap_passes_float32(self, monkeypatch):
+        captured = _patch_compute(monkeypatch)
+        h, w, b = 6, 5, 20
+        fill_val = -32768.0
+        values = 1.0 + np.random.RandomState(0).rand(b, h, w)  # float64, as load_product
+        values[:, 0, 1] = fill_val
+        values[3, 4, 2] = np.inf
+        rpcs_inputs = []
+
+        def fake_read_rpcs(input_npy, rpcs, dst_crs, resolution_dst_crs, fill_value_default):
+            # Like read.read_rpcs: fresh output with the input dtype.
+            rpcs_inputs.append(input_npy)
+            return GeoTensor(input_npy.copy(), transform=TRANSFORM_60M, crs=dst_crs,
+                             fill_value_default=fill_value_default)
+
+        monkeypatch.setattr(pv.read, "read_rpcs", fake_read_rpcs)
+        enmapi = MagicMock()
+        enmapi.load_product.return_value = GeoTensor(values, transform=TRANSFORM_60M,
+                                                     crs=CRS_UTM10, fill_value_default=fill_val)
+        enmapi.wl_center = {"swir": np.linspace(2000, 2500, b)}
+
+        pv.compute_enmap(enmapi, _zero_cmf(h, w), polygons=[], target_signature=np.ones(b))
+
+        assert rpcs_inputs[0].dtype == np.float32
+        radiance = captured["radiance"]
+        mask = captured["clouds_and_surface_water_mask"]
+        assert radiance.dtype == np.float32
+        assert radiance.shape == (h, w, b)
+        np.testing.assert_array_equal(np.argwhere(mask), [[0, 1], [4, 2]])
+        assert np.all(radiance[0, 1] == 0)
+        assert radiance[4, 2, 3] == 0
+        np.testing.assert_array_equal(
+            radiance[~mask], np.transpose(values, (1, 2, 0))[~mask].astype(np.float32)
+        )
+
+    def test_compute_emit_leaves_raw_radiance_cache_untouched(self, monkeypatch):
+        """Only the fresh orthorectified cube is modified, not the cached raw radiance."""
+        from georeader import griddata
+
+        captured = _patch_compute(monkeypatch)
+        monkeypatch.setattr(pv, "load_target_spectrum_mf", lambda _img: np.ones(50))
+        h, w, b = 6, 7, 50
+        cache = np.ones((b, h, w), dtype=np.float32)  # load_raw() output, (C, H, W)
+        cache[:, 1, 1] = pv.EMIT_RADIANCE_FILL_VALUE
+        cache[3, 2, 4] = np.nan
+        cache_before = cache.copy()
+
+        rows, cols = np.mgrid[0:h, 0:w]
+        glt = GeoTensor(np.stack([cols, rows]), transform=TRANSFORM_60M, crs=CRS_UTM10,
+                        fill_value_default=-1)
+        emit_image = MagicMock()
+        emit_image.load_raw.return_value = cache
+        emit_image.wavelengths = np.linspace(400, 2500, b)
+        emit_image.georreference.side_effect = (
+            lambda arr, fill_value_default=None: griddata.georreference(
+                glt, arr, fill_value_default=fill_value_default)
+        )
+
+        pv.compute_emit(emit_image, _zero_cmf(h, w), polygons=[])
+
+        np.testing.assert_array_equal(cache, cache_before)  # NaN compare equal here
+        radiance = captured["radiance"]
+        assert not np.shares_memory(radiance, cache)
+        assert np.all(radiance[1, 1] == 0)
+        assert radiance[2, 4, 3] == 0
+        assert np.all(np.isfinite(radiance))
+        assert captured["clouds_and_surface_water_mask"][[1, 2], [1, 4]].all()
+

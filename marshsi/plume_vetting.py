@@ -386,6 +386,30 @@ EMIT_RADIANCE_FILL_VALUE = -9999
 PRISMA_RADIANCE_FILL_VALUE = -20
 
 
+def _zero_invalid_radiance_inplace(
+    values: NDArray, fill_value: float, fill_or_below: bool = False
+) -> NDArray:
+    """Set fill and non-finite radiance to 0 in place, one band at a time.
+
+    Avoids full-cube temporaries: ``values`` must be an array the caller owns.
+
+    Args:
+        values: Radiance cube, shape (B, H, W). Modified in place.
+        fill_value: Radiance fill value.
+        fill_or_below: If True, values ``<= fill_value`` are fill (PRISMA).
+
+    Returns:
+        Boolean mask, shape (H, W). True where any band was fill or non-finite.
+    """
+    rdn_invalid = np.zeros(values.shape[1:], dtype=bool)
+    for band in values:
+        bad = (band <= fill_value) if fill_or_below else (band == fill_value)
+        bad |= ~np.isfinite(band)
+        rdn_invalid |= bad
+        band[bad] = 0
+    return rdn_invalid
+
+
 def compute_emit(
     emit_image: EMITImage,
     cmf: GeoTensor,
@@ -474,10 +498,12 @@ def compute_emit(
     #     f"n_pixels_total={int(rdn_sensor_arr.shape[1] * rdn_sensor_arr.shape[2])}"
     # )
 
+    # georreference returns a fresh cube, so it can be modified in place below
+    # without touching the raw radiance (or its cache).
     data = emit_image.georreference(
         rdn_sensor_arr, fill_value_default=EMIT_RADIANCE_FILL_VALUE
     )
-    rdn_raw = np.transpose(data.values, (1, 2, 0))   # (B, H, W) → (H, W, B)
+    rdn_values = data.values.astype(np.float32, copy=False)  # (B, H, W)
 
     # logger.debug(
     #     f"[compute_emit] emit_image.crs={getattr(emit_image, 'crs', None)}, "
@@ -511,10 +537,7 @@ def compute_emit(
     # Build the mask required by compute()'s contract: pixels with non-finite
     # or fill-value radiance, plus pixels with non-finite or fill-value CMF.
     # Optionally OR in the L2A cloud + surface-water mask (off by default).
-    rdn_invalid = (
-        np.any(~np.isfinite(rdn_raw), axis=-1)
-        | np.any(rdn_raw == EMIT_RADIANCE_FILL_VALUE, axis=-1)
-    )
+    rdn_invalid = _zero_invalid_radiance_inplace(rdn_values, EMIT_RADIANCE_FILL_VALUE)
     cmf_invalid = ~np.isfinite(cmf.values) | (cmf.values == cmf.fill_value_default)
     mask = rdn_invalid | cmf_invalid
 
@@ -532,7 +555,7 @@ def compute_emit(
     #     f"of {mask.size} pixels ({100.0 * mask.sum() / mask.size:.2f}%)"
     # )
 
-    rdn = np.where(rdn_raw == EMIT_RADIANCE_FILL_VALUE, 0, rdn_raw)
+    rdn = np.transpose(rdn_values, (1, 2, 0))  # (B, H, W) → (H, W, B) view
 
     wavelengths = np.asarray(emit_image.wavelengths)
 
@@ -611,17 +634,19 @@ def compute_prisma(
 
     # Build the mask required by compute()'s contract: pixels with non-finite
     # or fill-value radiance, plus pixels with non-finite or fill-value CMF.
-    # rdn_geo.values has shape (B, H, W); reduce along the band axis.
-    rdn_invalid = np.any(~np.isfinite(rdn_geo.values), axis=0) | np.any(
-        rdn_geo.values <= PRISMA_RADIANCE_FILL_VALUE, axis=0
+    # rdn_geo.values has shape (B, H, W) and is a fresh cube: zero the fill /
+    # non-finite values in place.
+    rdn_invalid = _zero_invalid_radiance_inplace(
+        rdn_geo.values, PRISMA_RADIANCE_FILL_VALUE, fill_or_below=True
     )
     cmf_invalid = ~np.isfinite(cmf.values) | (cmf.values == cmf.fill_value_default)
     mask = rdn_invalid | cmf_invalid
 
-    # Transpose radiance to (H, W, B) and replace fill / non-finite values with 0
-    rdn_vals = np.transpose(rdn_geo.values, (1, 2, 0))
-    rdn_vals = np.where(np.isfinite(rdn_vals), rdn_vals, 0.0)
-    rdn_vals = np.where(rdn_vals <= PRISMA_RADIANCE_FILL_VALUE, 0.0, rdn_vals)
+    # read_to_crs returns float64 whatever the input dtype: keep a single
+    # float32 cube and transpose it to (H, W, B) without copying.
+    rdn_values = rdn_geo.values.astype(np.float32)
+    del rdn_geo
+    rdn_vals = np.transpose(rdn_values, (1, 2, 0))
 
     wavelengths = np.mean(np.asarray(pi.wavelength_swir), axis=0)
 
@@ -696,27 +721,26 @@ def compute_enmap(
     data_swir = enmapi.load_product("SPECTRAL_IMAGE_SWIR")
     fill_val = data_swir.fill_value_default
     # apply RPC EnMAP (needed to have colocated data with the plume).
+    # read_rpcs keeps the input dtype and returns a fresh cube.
     data_swir = read.read_rpcs(
-            data_swir.values.astype(np.float32),
+            data_swir.values.astype(np.float32, copy=False),
             rpcs=enmapi.rpcs_swir,
             dst_crs=cmf.crs,
             resolution_dst_crs=30,
             fill_value_default=fill_val,
         )
 
-    rdn = np.transpose(data_swir.values, (1, 2, 0)).astype(np.float64)
-
     if not cmf.same_extent(data_swir):
         cmf = read.read_reproject_like(cmf, data_swir)
 
     # Build the mask required by compute()'s contract: pixels with non-finite
     # or fill-value radiance, plus pixels with non-finite or fill-value CMF.
-    rdn_invalid = np.any(~np.isfinite(rdn), axis=-1) | np.any(rdn == fill_val, axis=-1)
+    # Fill / non-finite radiance is zeroed in place.
+    rdn_invalid = _zero_invalid_radiance_inplace(data_swir.values, fill_val)
     cmf_invalid = ~np.isfinite(cmf.values) | (cmf.values == cmf.fill_value_default)
     mask = rdn_invalid | cmf_invalid
 
-    rdn[rdn == fill_val] = 0.0
-    rdn = np.where(~np.isfinite(rdn), 0.0, rdn)
+    rdn = np.transpose(data_swir.values, (1, 2, 0))  # (B, H, W) → (H, W, B) view
 
     wavelengths = np.asarray(enmapi.wl_center["swir"])
 
