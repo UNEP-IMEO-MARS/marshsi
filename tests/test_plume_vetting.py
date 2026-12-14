@@ -569,7 +569,7 @@ class TestWrappersFloat32Radiance:
         assert np.all(radiance[2, 3, :4] == 1)
         assert captured["clouds_and_surface_water_mask"][2, 3]
 
-    def test_compute_prisma_passes_float32(self, monkeypatch):
+    def test_compute_prisma_keeps_float64(self, monkeypatch):
         captured = _patch_compute(monkeypatch)
         h, w, b = 7, 6, 20
         rdn_hwb = 1.0 + np.random.RandomState(0).rand(h, w, b)
@@ -592,14 +592,14 @@ class TestWrappersFloat32Radiance:
 
         radiance = captured["radiance"]
         mask = captured["clouds_and_surface_water_mask"]
-        assert radiance.dtype == np.float32
-        assert captured["work_dtype"] is np.float64  # pairing keeps its float64 precision
+        assert radiance.dtype == np.float64  # read_to_crs output kept: results as on main
+        assert captured["work_dtype"] is np.float64
         assert radiance.shape == (h, w, b)
         assert np.all(np.isfinite(radiance))
         np.testing.assert_array_equal(np.argwhere(mask), [[1, 2], [3, 4], [5, 1]])
         assert np.all(radiance[1, 2] == 0)
         assert radiance[3, 4, 5] == 0 and radiance[5, 1, 7] == 0
-        np.testing.assert_array_equal(radiance[~mask], rdn_hwb[~mask].astype(np.float32))
+        np.testing.assert_array_equal(radiance[~mask], rdn_hwb[~mask])
 
     def test_compute_enmap_passes_float32(self, monkeypatch):
         captured = _patch_compute(monkeypatch)

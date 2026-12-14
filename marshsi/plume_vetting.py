@@ -649,11 +649,10 @@ def compute_prisma(
     cmf_invalid = ~np.isfinite(cmf.values) | (cmf.values == cmf.fill_value_default)
     mask = rdn_invalid | cmf_invalid
 
-    # read_to_crs returns float64 whatever the input dtype: keep a single
-    # float32 cube and transpose it to (H, W, B) without copying.
-    rdn_values = rdn_geo.values.astype(np.float32)
-    del rdn_geo
-    rdn_vals = np.transpose(rdn_values, (1, 2, 0))
+    # Keep read_to_crs's float64 output (one cube, zeroed in place above). Rounding the
+    # interpolated radiance to float32 saves no peak memory here (the interpolation
+    # dominates it) and changes which background pixels get paired.
+    rdn_vals = np.transpose(rdn_geo.values, (1, 2, 0))  # (B, H, W) → (H, W, B) view
 
     wavelengths = np.mean(np.asarray(pi.wavelength_swir), axis=0)
 
