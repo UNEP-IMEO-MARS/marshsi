@@ -137,6 +137,7 @@ def compute(
     fit_wl_range: tuple[float, float] = (2100, 2440),
     random_seed: Optional[int] = None,
     logger=None,
+    work_dtype=None,
 ) -> dict:
     """Compute plume-vetting scores for a list of candidate polygons.
 
@@ -179,6 +180,9 @@ def compute(
         logger: Loguru-compatible logger. If None, uses the module-level loguru
             logger. Debug messages trace scene-level stats and per-polygon
             iteration; error messages signal mask-contract violations.
+        work_dtype: dtype of the per-polygon spectral arithmetic (pixel pairing and
+            ratio). None keeps the radiance dtype. The radiance cube can then stay
+            float32 while the pairing runs in float64.
 
     Returns:
         dict keyed by polygon index. Each value is a dict with keys:
@@ -287,6 +291,7 @@ def compute(
             1,  # dist_opt=1: L1-normalised similarity
             rng=rng,
             logger=logger,
+            work_dtype=work_dtype,
         )
         if results is None:
             logger.debug(
@@ -674,6 +679,9 @@ def compute_prisma(
         fit_wl_range=fit_wl_range,
         random_seed=random_seed,
         logger=logger,
+        # The cube is float32 to save memory; the pixel pairing keeps the float64
+        # precision it had before (it decides near-ties between background pixels).
+        work_dtype=np.float64,
     )
 
 
@@ -761,4 +769,7 @@ def compute_enmap(
         fit_wl_range=fit_wl_range,
         random_seed=random_seed,
         logger=logger,
+        # The cube is float32 to save memory; the pixel pairing keeps the float64
+        # precision it had before (it decides near-ties between background pixels).
+        work_dtype=np.float64,
     )

@@ -563,6 +563,7 @@ class TestWrappersFloat32Radiance:
 
         radiance = captured["radiance"]
         assert radiance.dtype == np.float32
+        assert captured.get("work_dtype") is None  # EMIT: arithmetic stays float32, as before
         assert radiance.shape == (h, w, b)
         assert radiance[2, 3, 4] == 0
         assert np.all(radiance[2, 3, :4] == 1)
@@ -592,6 +593,7 @@ class TestWrappersFloat32Radiance:
         radiance = captured["radiance"]
         mask = captured["clouds_and_surface_water_mask"]
         assert radiance.dtype == np.float32
+        assert captured["work_dtype"] is np.float64  # pairing keeps its float64 precision
         assert radiance.shape == (h, w, b)
         assert np.all(np.isfinite(radiance))
         np.testing.assert_array_equal(np.argwhere(mask), [[1, 2], [3, 4], [5, 1]])
@@ -626,6 +628,7 @@ class TestWrappersFloat32Radiance:
         radiance = captured["radiance"]
         mask = captured["clouds_and_surface_water_mask"]
         assert radiance.dtype == np.float32
+        assert captured["work_dtype"] is np.float64
         assert radiance.shape == (h, w, b)
         np.testing.assert_array_equal(np.argwhere(mask), [[0, 1], [4, 2]])
         assert np.all(radiance[0, 1] == 0)
@@ -785,3 +788,40 @@ class TestComputeMasksOncePerCall:
             assert new[pol_idx]["D_norm"] == old[pol_idx]["D_norm"]
             assert new[pol_idx]["alpha_con_len"] == old[pol_idx]["alpha_con_len"]
             np.testing.assert_array_equal(new[pol_idx]["ratio"], old[pol_idx]["ratio"])
+
+
+@pytest.mark.filterwarnings("ignore::scipy.optimize.OptimizeWarning")
+class TestWorkDtype:
+    """A float32 cube with work_dtype=float64 scores exactly like the float64 cube."""
+
+    def test_float32_cube_with_float64_work_dtype_matches_float64_cube(self):
+        scene = TestComputeMasksOncePerCall()._scene_with_three_plumes()
+        # Radiance exactly representable in float32 (as EnMAP's, which is float32 on disk).
+        rdn64 = scene["radiance"].astype(np.float32).astype(np.float64)
+        common = {k: v for k, v in scene.items() if k != "radiance"}
+
+        ref = pv.compute(radiance=rdn64, random_seed=0, **common)
+        new = pv.compute(radiance=rdn64.astype(np.float32), random_seed=0,
+                         work_dtype=np.float64, **common)
+
+        assert ref and set(ref) == set(new)
+        for k in ref:
+            assert new[k]["D_norm"] == ref[k]["D_norm"]
+            assert new[k]["alpha_con_len"] == ref[k]["alpha_con_len"]
+            np.testing.assert_array_equal(new[k]["ratio"], ref[k]["ratio"])
+
+    def test_default_work_dtype_keeps_the_radiance_dtype(self, monkeypatch):
+        scene = TestComputeMasksOncePerCall()._scene_with_three_plumes()
+        rdn32 = scene["radiance"].astype(np.float32)
+        common = {k: v for k, v in scene.items() if k != "radiance"}
+        seen = []
+        original = pv.get_radiance_ratio
+
+        def spy(*args, **kwargs):
+            seen.append(kwargs.get("work_dtype"))
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(pv, "get_radiance_ratio", spy)
+        pv.compute(radiance=rdn32, random_seed=0, **common)
+
+        assert seen and all(d is None for d in seen)
