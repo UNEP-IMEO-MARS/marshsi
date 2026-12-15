@@ -158,7 +158,7 @@ def get_neighboring_points(top_points, square_size, point_inside_plume, remove_c
     return all_neighboring_points
 
 
-def get_radiance_ratio(wl, radius, num_pts, rdn, mf, orig_plume_coord, orig_points_inside_plume, ind, ite, ii, combined_mask, background_mask, plume_mask, dist_opt, rng=None, logger=None):
+def get_radiance_ratio(wl, radius, num_pts, rdn, mf, orig_plume_coord, orig_points_inside_plume, ind, ite, ii, combined_mask, background_mask, plume_mask, dist_opt, rng=None, logger=None, work_dtype=None):
     if rng is None:
         rng = np.random.RandomState()
     if logger is None:
@@ -230,11 +230,12 @@ def get_radiance_ratio(wl, radius, num_pts, rdn, mf, orig_plume_coord, orig_poin
     min_y = max(min(y_coords) - radius, 0)
     max_y = min(max(y_coords) + radius, rdn.shape[1] - 1)
 
-    A_data = rdn[x_coords, y_coords, :]
+    # work_dtype: precision of the per-polygon arithmetic (None keeps the radiance dtype).
+    A_data = np.asarray(rdn[x_coords, y_coords, :], dtype=work_dtype)
     A_data=A_data[:,ind]  # target spectra outside methane absorption region
 
     B_data_full = rdn[min_x:max_x+1, min_y:max_y+1, :]
-    B_data_full=B_data_full[:,:,ind]  #candidate background spectra outside methane absorption region
+    B_data_full=np.asarray(B_data_full[:,:,ind], dtype=work_dtype)  #candidate background spectra outside methane absorption region
 
     background_mask[x_coords, y_coords] = True # mask out target pixels from background pixels
     condition_mask=background_mask[min_x:max_x+1, min_y:max_y+1]
@@ -294,10 +295,10 @@ def get_radiance_ratio(wl, radius, num_pts, rdn, mf, orig_plume_coord, orig_poin
     avg_top_mf = np.mean([v for v in top_mf if v != -9999])
 
     top_rdns = [rdn[i, j, :] for (i, j), _, _, in top_pairs] # radiance of target pixels
-    avg_top_rdn = np.mean(top_rdns, axis=0)
+    avg_top_rdn = np.mean(np.asarray(top_rdns, dtype=work_dtype), axis=0)
 
     low_rdns = [rdn[i, j, :] for _, (i, j), _, in top_pairs] # radiance of background pixels
-    avg_low_rdn = np.mean(low_rdns, axis=0)
+    avg_low_rdn = np.mean(np.asarray(low_rdns, dtype=work_dtype), axis=0)
 
     ratio=avg_top_rdn/avg_low_rdn # target-to-background radiance ratio
 
