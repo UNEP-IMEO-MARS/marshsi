@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.1.9](https://github.com/UNEP-IMEO-MARS/marshsi/compare/v0.1.8...v0.1.9) (2026-12-15)
+
+
+### Bug Fixes
+
+* **vetting:** keep float64 pixel pairing for PRISMA and EnMAP ([ec32ecd](https://github.com/UNEP-IMEO-MARS/marshsi/commit/ec32ecdcf2c42a3aa35a116302459330684f2479))
+* **vetting:** keep PRISMA radiance in float64 ([c313ab2](https://github.com/UNEP-IMEO-MARS/marshsi/commit/c313ab2d7473445f8ebea2a98fbd1ab7ec32fa9b))
+
+
+### Performance Improvements
+
+* **vetting:** compute the masks once per call ([0994830](https://github.com/UNEP-IMEO-MARS/marshsi/commit/099483032000c91e6aae52c3e0ab667bf4dd7196))
+* **vetting:** float32 radiance with in-place fill replacement ([5aea203](https://github.com/UNEP-IMEO-MARS/marshsi/commit/5aea203d985185494a8f9da2c07547b64184bffa))
+
 ## [0.1.8](https://github.com/UNEP-IMEO-MARS/marshsi/compare/v0.1.7...v0.1.8) (2026-10-01)
 
 
