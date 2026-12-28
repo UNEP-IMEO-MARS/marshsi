@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.10](https://github.com/UNEP-IMEO-MARS/marshsi/compare/v0.1.9...v0.1.10) (2026-12-28)
+
+
+### Bug Fixes
+
+* **vetting:** skip polygons left with no radiance pairs ([1869d64](https://github.com/UNEP-IMEO-MARS/marshsi/commit/1869d64a538022b989f3d2cd1759dde69f3c4bfa))
+* **vetting:** skip polygons left with no radiance pairs ([1e03b51](https://github.com/UNEP-IMEO-MARS/marshsi/commit/1e03b513ec5b14ae1a27b0c3f24f8820c6796d11))
+
 ## [0.1.9](https://github.com/UNEP-IMEO-MARS/marshsi/compare/v0.1.8...v0.1.9) (2026-12-15)
 
 
