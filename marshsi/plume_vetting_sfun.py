@@ -290,6 +290,9 @@ def get_radiance_ratio(wl, radius, num_pts, rdn, mf, orig_plume_coord, orig_poin
     top_pairs.sort(key=lambda x: x[2])
     num_pairs_to_select = int(0.5 * len(top_pairs))
     top_pairs = top_pairs[:num_pairs_to_select]   # choose smallest 50%
+    if not top_pairs:  # fewer than 2 pairs: no ratio to fit, skip the polygon
+        logger.warning(f"[get_radiance_ratio] only {len(top_points)} target pixel(s); polygon skipped")
+        return None
 
     top_mf = [mf[i, j] for (i, j), _, _, in top_pairs] # MF of target pixels
     avg_top_mf = np.mean([v for v in top_mf if v != -9999])

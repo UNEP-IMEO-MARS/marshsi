@@ -206,6 +206,22 @@ class TestComputeContractEnforcement:
         error_msgs = " ".join(c[0][0] for c in mock_logger.error.call_args_list)
         assert "non-finite row" in error_msgs
 
+    def test_single_target_pixel_skips_polygon(self):
+        """A one-pixel plume leaves no pair after the 50% cut: the polygon is skipped
+        instead of raising IndexError on a scalar ratio."""
+        mock_logger = MagicMock()
+        result = pv.compute(
+            radius=8,
+            num_pts=4,
+            min_polygon_size=0,
+            random_seed=0,
+            logger=mock_logger,
+            **_build_synthetic_scene(plume_size=1),
+        )
+        assert result == {}
+        warn_msgs = " ".join(c[0][0] for c in mock_logger.warning.call_args_list)
+        assert "polygon skipped" in warn_msgs
+
     def test_masking_the_bad_pixel_lets_compute_run(self, recwarn):
         """When the caller correctly flags the bad pixel, the polygon is skipped
         cleanly inside get_radiance_ratio (returns None) and compute() returns
